@@ -2,7 +2,8 @@
 """Compute finite-size secret-key rates for the B92 QKD protocol.
 
 The calculation uses PICOS and the QICS solver to evaluate the Renyi-entropy
-optimization. It writes the numerical results to CSV and creates a PNG plot.
+optimization at the variance-based Renyi parameter for each block length.
+It writes the numerical results to CSV and creates a PNG plot.
 Run this file with --help to see the available configuration options.
 
 Runtime dependencies: cvxopt, matplotlib, mpmath, numpy, picos, qics, and scipy.
@@ -14,11 +15,11 @@ import argparse
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 from mpmath import superfac
-from scipy.optimize import brentq, minimize
+from scipy.optimize import brentq
 from scipy.special import xlogy
 from scipy.stats import entropy
 
@@ -28,7 +29,7 @@ LOGGER = logging.getLogger(__name__)
 # Fixed protocol and numerical parameters. Only the depolarizing probability
 # and output prefix are user inputs.
 LOG10_ROUNDS_MIN = 5.0
-LOG10_ROUNDS_MAX = 10.5
+LOG10_ROUNDS_MAX = 10.0
 NUM_POINTS = 100
 RECONCILIATION_EFFICIENCY = 1.0
 SIGNAL_AMPLITUDE = 0.38
@@ -42,19 +43,16 @@ EXTRACT_PROBABILITY = 1.0 - TEST_PROBABILITY - TRASH_PROBABILITY
 # sqrt(2 epsilon)-secrecy.
 SAMPLING_SECURITY_EXPONENT = 2 * SECURITY_EXPONENT + 2
 SOLVER = "qics"
-MAX_ITERATIONS = 1000
-NELDER_MEAD_TOLERANCE = 1e-8
 
 
 @dataclass
 class PhaseErrorContext:
-    """Fixed inputs and diagnostic state for one scalar optimization."""
+    """Inputs to the fixed-parameter phase-error calculation."""
 
     bounds: Tuple[float, float, float, float]
     filtered_rounds: float
     total_rounds: float
     minus_log_epsilon: float
-    density_operators: Dict[float, np.ndarray] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -65,7 +63,7 @@ class RateResult:
     key_rate: float
     bit_error_entropy: float
     phase_error_entropy: float
-    optimized_renyi_parameter: float
+    renyi_parameter: float
     density_operator: Optional[np.ndarray] = field(default=None, repr=False)
 
     def as_row(self) -> Tuple[float, float, float, float, float]:
@@ -74,7 +72,7 @@ class RateResult:
             self.key_rate,
             self.bit_error_entropy,
             self.phase_error_entropy,
-            self.optimized_renyi_parameter,
+            self.renyi_parameter,
         )
 
 
@@ -165,7 +163,9 @@ def _psd_matrix_log(matrix: np.ndarray) -> np.ndarray:
     return eigenvectors @ np.diag(log_eigenvalues) @ eigenvectors.conj().T
 
 
-def phase_error_objective(variable: np.ndarray, context: PhaseErrorContext) -> float:
+def solve_phase_error(
+    renyi_parameter: float, context: PhaseErrorContext,
+) -> Optional[Tuple[float, np.ndarray]]:
     """Evaluate the finite-size phase-error objective."""
 
     try:
@@ -175,9 +175,8 @@ def phase_error_objective(variable: np.ndarray, context: PhaseErrorContext) -> f
             "PICOS and its cvxopt dependency are required for optimization"
         ) from error
 
-    renyi_parameter = float(variable[0])
     if not 0.0 < renyi_parameter < 1.0:
-        return 10.0
+        raise ValueError("Renyi parameter must be strictly between 0 and 1")
 
     alpha = SIGNAL_AMPLITUDE
     beta = COMPLEMENTARY_AMPLITUDE
@@ -267,15 +266,14 @@ def phase_error_objective(variable: np.ndarray, context: PhaseErrorContext) -> f
     problem.solve(solver=SOLVER, primals=None, duals=None)
     if problem.status != "optimal":
         LOGGER.warning("Convex optimization status: %s", problem.status)
-        return 100.0
+        return None
 
     phase_entropy = -float(renyi_entropy) / np.log(2)
-    context.density_operators[renyi_parameter] = np.array(density_operator)
     de_finetti_penalty = (
         18.0 * np.log2(context.filtered_rounds + 1)
         + context.minus_log_epsilon / renyi_parameter
     ) / context.total_rounds
-    return phase_entropy + de_finetti_penalty
+    return phase_entropy + de_finetti_penalty, np.array(density_operator)
 
 
 def _entropy_statistics(
@@ -362,7 +360,7 @@ def calculate_rate(
 
     estimated_bit_error = _upper_reverse_kl_probability(
         bit_errs / success_rounds,
-        (SECURITY_EXPONENT + 1) / (filtered_rounds + success_rounds),
+        (SECURITY_EXPONENT + 1) / success_rounds,
     ) * (1 + success_rounds / filtered_rounds) - bit_errs / filtered_rounds
 
     p_minus = TRASH_PROBABILITY * minus_rate
@@ -423,17 +421,17 @@ def calculate_rate(
             f"Entropy variance must be positive; received {entropy_variance}"
         )
 
-    initial_renyi_parameter = min(
+    renyi_parameter = min(
         np.sqrt(
             2.0 * np.log2(np.e) * minus_log_epsilon / (total_rounds * entropy_variance)
         ),
         1.0 - 1e-3,
     )
     LOGGER.info(
-        "N=10^%.4f: initial Renyi parameter=%.6g, "
+        "N=10^%.4f: chosen Renyi parameter=%.6g, "
         "conditional entropy=%.6g, entropy variance=%.6g",
         np.log10(total_rounds),
-        initial_renyi_parameter,
+        renyi_parameter,
         -minus_conditional_entropy,
         entropy_variance,
     )
@@ -444,59 +442,43 @@ def calculate_rate(
         total_rounds=total_rounds,
         minus_log_epsilon=minus_log_epsilon,
     )
-    optimization = minimize(
-        phase_error_objective,
-        x0=np.array([initial_renyi_parameter]),
-        args=(context,),
-        method="Nelder-Mead",
-        options={
-            "maxiter": MAX_ITERATIONS,
-            "xatol": NELDER_MEAD_TOLERANCE,
-            "fatol": NELDER_MEAD_TOLERANCE,
-        },
-    )
+    solution = solve_phase_error(renyi_parameter, context)
 
-    bit_entropy = float(
-        entropy([estimated_bit_error, 1.0 - estimated_bit_error], base=2)
-    )
-    if not optimization.success or not context.density_operators:
-        LOGGER.warning(
-            "Scalar optimization failed for N=10^%.4f: %s",
-            np.log10(total_rounds),
-            optimization.message,
+    if estimated_bit_error < 0.5:
+        bit_entropy = float(
+            entropy([estimated_bit_error, 1.0 - estimated_bit_error], base=2)
         )
+    else: 
+        bit_entropy = 1.0
+    
+    if solution is None:
         return RateResult(
             log10_total_rounds=float(np.log10(total_rounds)),
             key_rate=0.0,
             bit_error_entropy=bit_entropy,
             phase_error_entropy=0.0,
-            optimized_renyi_parameter=float("nan"),
+            renyi_parameter=renyi_parameter,
         )
 
-    optimized_parameter = float(optimization.x[0])
-    closest_parameter = min(
-        context.density_operators,
-        key=lambda value: abs(value - optimized_parameter),
-    )
-    optimized_density_operator = context.density_operators[closest_parameter]
-    phase_entropy = float(optimization.fun) / (
+    phase_cost, optimized_density_operator = solution
+    phase_entropy = phase_cost / (
         EXTRACT_PROBABILITY * filtered_rate
     )
     key_rate = max(
         EXTRACT_PROBABILITY
         * filtered_rate
         * (1.0 - RECONCILIATION_EFFICIENCY * bit_entropy)
-        - float(optimization.fun) - (SECURITY_EXPONENT + 1) / (EXTRACT_PROBABILITY * filtered_rate * total_rounds),
+        - phase_cost - (SECURITY_EXPONENT + 1) / total_rounds,
         0.0,
     )
     LOGGER.info(
         "N=10^%.4f: key rate=%.6g, bit entropy=%.6g, "
-        "phase entropy=%.6g, optimized Renyi parameter=%.6g",
+        "phase entropy=%.6g, chosen Renyi parameter=%.6g",
         np.log10(total_rounds),
         key_rate,
         bit_entropy,
         phase_entropy,
-        optimized_parameter,
+        renyi_parameter,
     )
     LOGGER.debug("Optimized density operator:\n%s", optimized_density_operator)
     return RateResult(
@@ -504,7 +486,7 @@ def calculate_rate(
         key_rate=key_rate,
         bit_error_entropy=bit_entropy,
         phase_error_entropy=phase_entropy,
-        optimized_renyi_parameter=optimized_parameter,
+        renyi_parameter=renyi_parameter,
         density_operator=optimized_density_operator,
     )
 
@@ -548,7 +530,7 @@ def save_results(
         delimiter=",",
         header=(
             "log10_total_rounds,key_rate,bit_error_entropy,"
-            "phase_error_entropy,optimized_renyi_parameter"
+            "phase_error_entropy,renyi_parameter"
         ),
         comments="",
     )

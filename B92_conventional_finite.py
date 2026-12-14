@@ -42,9 +42,10 @@ SIGNAL_PROBABILITY = 1.0 / 3.0
 TEST_PROBABILITY = 1.0 / 3.0
 TRASH_PROBABILITY = 1.0 / 3.0
 
-# Alternative sweep retained for reproducing longer runs:
-# LOG_TOTAL_ROUNDS = np.linspace(6.5, 11.5, 150)
-LOG_TOTAL_ROUNDS = np.linspace(5.0, 10.5, 100)
+
+LOG_TOTAL_ROUNDS = np.linspace(5.0, 10., 100)
+# Used to omit the irrelevant points
+# LOG_TOTAL_ROUNDS = LOG_TOTAL_ROUNDS[20:]
 NUMBER_OF_OUTCOMES = 4
 INITIAL_GAP_DEVIATION = 0.25
 GAP_DEVIATION_SCALE = 0.45
@@ -76,6 +77,7 @@ class RoundResult:
     phase_error_entropy: float
     empirical_probabilities: np.ndarray
     affine_coefficients: np.ndarray
+    boundary_shift: float
 
     def as_row(self) -> Sequence[float]:
         return (
@@ -85,6 +87,7 @@ class RoundResult:
             self.phase_error_entropy,
             *self.empirical_probabilities,
             *self.affine_coefficients,
+            self.boundary_shift,
         )
 
 
@@ -172,19 +175,18 @@ class PhaseErrorModel:
         phase_bit = cp.trace(
             bit_error_matrix[2:, 2:] @ self.state[2:, 2:]
         )
-        rejected = 1.0 - cp.trace(filter_matrix @ self.state)
+        other = 1.0 - cp.trace(filter_matrix @ self.state)
         self.model_probabilities = cp.hstack(
             [
                 no_phase_no_bit,
                 phase_no_bit,
                 no_phase_bit,
                 phase_bit,
-                rejected,
+                other,
             ]
         )
 
-        # [lower filter rate, upper minus rate, upper bit-error rate,
-        #  rejected-event rate, upper filter rate]
+        # [lower filter rate, upper minus rate, upper bit-error rate, other-event rate, upper filter rate]
         self.bounds = cp.Parameter(5, nonneg=True)
         physical_constraints = [
             cp.sum(self.state_elements[:4]) == 1.0,
@@ -199,8 +201,7 @@ class PhaseErrorModel:
             self.model_probabilities[4] >= 1.0 - self.bounds[4],
         ]
 
-        # [P(no phase, no bit), P(phase, no bit), P(no phase, bit),
-        #  P(phase, bit), P(rejected)]
+        # [P(no phase, no bit), P(phase, no bit), P(no phase, bit), P(phase, bit), P(other)]
         self.empirical_probabilities = cp.Variable(5, nonneg=True)
         self.auxiliary_constraints = [
             self.empirical_probabilities == self.model_probabilities
@@ -233,7 +234,6 @@ class PhaseErrorModel:
                 self.linear_coefficients @ self.empirical_probabilities
                 >= self.linear_gap,
                 cp.sum(self.empirical_probabilities) == 1.0,
-                self.empirical_probabilities[4] == self.bounds[3],
             ],
         )
         self.phase_entropy_problem = cp.Problem(
@@ -252,7 +252,7 @@ class PhaseErrorModel:
             [ALPHA, BETA, MEASUREMENT_GAIN]
         )
         self._solutions: Dict[
-            float, Tuple[np.ndarray, np.ndarray]
+            float, Tuple[np.ndarray, np.ndarray, float]
         ] = {}
 
     def prepare_round(
@@ -345,13 +345,14 @@ class PhaseErrorModel:
         self._solutions[deviation_value] = (
             empirical,
             coefficients,
+            base_gap * deviation_value,
         )
         return float(self.phase_entropy_problem.value)
 
     def solution_at(
         self,
         deviation: float,
-    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, float]]:
         """Return the stored solver values nearest an evaluated deviation."""
 
         if not self._solutions:
@@ -464,7 +465,7 @@ def finite_size_parameters(
     pre_sifting_bit_bound = _upper_reverse_kl_probability(
         bit_error_rate / test_filter_rate,
         (MINUS_LOG_SECURITY + 1.0)
-        / (total_rounds * (filter_rate + test_filter_rate)),
+        / (total_rounds * test_filter_rate),
     ) # MINUS_LOG_SECURITY + 1.0 = -\log(\varepsilon_{cor} / 2)
     bit_error_bound = (
         pre_sifting_bit_bound * (filter_rate + test_filter_rate)
@@ -569,12 +570,13 @@ def run_simulation(
         "empirical_phase_no_bit",
         "empirical_no_phase_bit",
         "empirical_phase_bit",
-        "empirical_rejected",
+        "empirical_other",
         "affine_coefficient_0",
         "affine_coefficient_1",
         "affine_coefficient_2",
         "affine_coefficient_3",
         "affine_coefficient_4",
+        "boundary_shift",
     ]
 
     with csv_path.open("w", newline="", encoding="utf-8") as output_file:
@@ -615,16 +617,20 @@ def run_simulation(
                 )
                 continue
 
-            empirical_probabilities, affine_coefficients = solution
-            bit_error_entropy = float(
-                entropy(
-                    [
-                        finite_size.bit_error_bound,
-                        1.0 - finite_size.bit_error_bound,
-                    ],
-                    base=2,
+            empirical_probabilities, affine_coefficients, boundary_shift = solution
+            if finite_size.bit_error_bound < 0.5:
+                bit_error_entropy = float(
+                    entropy(
+                        [
+                            finite_size.bit_error_bound,
+                            1.0 - finite_size.bit_error_bound,
+                        ],
+                        base=2,
+                    )
                 )
-            )
+            else:
+                bit_error_entropy = 1.
+
             phase_error_entropy = (
                 float(optimization.fun) / finite_size.filter_rate
             )
@@ -654,6 +660,7 @@ def run_simulation(
                 phase_error_entropy=phase_error_entropy,
                 empirical_probabilities=empirical_probabilities,
                 affine_coefficients=affine_coefficients,
+                boundary_shift=boundary_shift,
             )
             csv_writer.writerow(result.as_row())
             output_file.flush()

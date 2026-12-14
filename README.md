@@ -132,7 +132,7 @@ B92_key_rates_asymptotic_graph.csv contains five columns:
 
 ### Conventional finite-size results
 
-The conventional finite-size CSV records the logarithm of the total number of rounds, key rate, bit- and phase-error entropies, worst-case empirical probabilities, and affine-region coefficients. Column names are included in the first row.
+The conventional finite-size CSV records the logarithm of the total number of rounds, key rate, bit- and phase-error entropies, worst-case empirical probabilities, affine-region coefficients, and affine-region shift. Column names are included in the first row.
 
 ### New finite-size results
 
@@ -142,16 +142,15 @@ The new finite-size CSV contains:
 2. Key rate
 3. Bit-error entropy
 4. Phase-error entropy
-5. Optimized Renyi parameter
+5. Rényi parameter chosen using the entropy-variance heuristic (`renyi_parameter`)
 
 Column names are included in the first row.
 
 ## Numerical considerations
 
-- Both finite-size programs use fixed Nelder-Mead tolerances of
-  xatol = 1e-8 and fatol = 1e-8.
+- The conventional finite-size program uses Nelder–Mead with `xatol = 1e-8` and `fatol = 1e-8`.
+- For each block length, the new finite-size program chooses the Rényi parameter using the entropy variance of the expected state after filtering. It then solves the Rényi-entropy optimization with QICS at that parameter value.
 - The finite-size optimizations can take substantially longer than the plotting program.
-- Zero key-rate points are retained in the data but are not visible on a logarithmic plot.
 - The output filename must use the same decimal representation of DEP expected by B92_finite_graph.py. The commands above provide matching names.
 
 ## Troubleshooting
@@ -176,6 +175,10 @@ Install CVXOPT in the same Python environment:
 
 The current conventional finite-size implementation accepts only solutions reported as optimal by CVXPY/Mosek. Solutions reported as inaccurate are rejected rather than used in the key-rate calculation.
 
+If QICS returns a status other than `optimal`, the new finite-size program logs a warning and writes zero for both the key rate and the phase-error entropy at that block length. The phase-error entropy in that row is a placeholder.
+
 ## Citation and license
 
-When publishing results obtained with these programs, cite the associated research article and record the software version used. Before distributing the source publicly, add a repository-level LICENSE file and state the selected license here.
+The simulation code is distributed under the MIT License.
+
+If you publish results obtained with these programs, please cite the associated research article and report the software version or commit used.
